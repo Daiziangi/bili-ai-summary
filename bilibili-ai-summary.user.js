@@ -57,8 +57,13 @@
     const RE = /x\/player\/(wbi\/)?v2/;
     const grab = (json) => {
       try {
-        if (json && json.data && json.data.subtitle && json.data.subtitle.subtitles && json.data.subtitle.subtitles.length) {
-          playerSubtitles = json.data.subtitle.subtitles;
+        if (json && json.data && json.data.subtitle) {
+          const st = json.data.subtitle;
+          // 人工 CC 字幕 + AI 生成字幕（中文(AI) 在 ai_subtitle/ai_subtitles 字段）合并收集
+          const list = [].concat(Array.isArray(st.subtitles) ? st.subtitles : [])
+            .concat(Array.isArray(st.ai_subtitles) ? st.ai_subtitles : [])
+            .concat(st.ai_subtitle && !Array.isArray(st.ai_subtitle) ? [st.ai_subtitle] : []);
+          if (list.length) playerSubtitles = list;
         }
       } catch (e) { }
     };
@@ -175,7 +180,13 @@
     const qs = 'aid=' + aid + '&cid=' + cid + '&wts=' + wts;
     const w_rid = md5(qs + mk);
     const j = await jget('https://api.bilibili.com/x/player/wbi/v2?' + qs + '&w_rid=' + w_rid, true);
-    if (j && j.code === 0 && j.data && j.data.subtitle && j.data.subtitle.subtitles) return j.data.subtitle.subtitles;
+    if (j && j.code === 0 && j.data && j.data.subtitle) {
+      const st = j.data.subtitle;
+      const list = [].concat(Array.isArray(st.subtitles) ? st.subtitles : [])
+        .concat(Array.isArray(st.ai_subtitles) ? st.ai_subtitles : [])
+        .concat(st.ai_subtitle && !Array.isArray(st.ai_subtitle) ? [st.ai_subtitle] : []);
+      return list.length ? list : null;
+    }
     return null;
   }
 
