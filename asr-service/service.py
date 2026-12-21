@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response, HTTPException
 from pydantic import BaseModel
 
 BASE = Path(__file__).resolve().parent
@@ -115,6 +115,13 @@ class TranscribeIn(BaseModel):
 @app.get("/health")
 def health():
     return {"status": "ok", "model": CFG["model"], "device": CFG["device"], "ready": True}
+
+@app.get("/mermaid.min.js")
+def mermaid_js():
+    f = BASE / "static" / "mermaid.min.js"
+    if f.exists():
+        return Response(f.read_bytes(), media_type="application/javascript")
+    raise HTTPException(404)
 
 @app.get("/progress")
 def progress(bvid: str = ""):

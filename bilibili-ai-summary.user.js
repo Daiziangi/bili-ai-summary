@@ -13,6 +13,7 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @connect      api.bilibili.com
+// @connect      registry.npmmirror.com
 // @connect      cdn.jsdelivr.net
 // @connect      localhost
 // @connect      127.0.0.1
@@ -335,6 +336,9 @@
       #bil-ai-msgs code{background:#2f333a;border-radius:3px;padding:1px 4px;font-size:12px;font-family:Menlo,Consolas,monospace;}
       #bil-ai-msgs pre{background:#22252a;border:1px solid #33373d;border-radius:6px;padding:8px;overflow-x:auto;font-size:12px;white-space:pre-wrap;word-break:break-word;margin:6px 0;}
       #bil-ai-msgs hr{border:none;border-top:1px solid #33373d;margin:8px 0;}
+      .bil-ai-mmd{text-align:center;padding:6px 0;}
+      .bil-ai-mmd svg{width:100% !important;max-width:100% !important;height:auto !important;font-size:16px;}
+      .bil-ai-mmd[data-zoom="1"]{cursor:zoom-in;}
       #bil-ai-msgs a{color:#66b3ff;}
       #bil-ai-msgs strong{color:#fff;}
       #bil-ai-msgs table{border-collapse:collapse;margin:6px 0;width:100%;font-size:12px;display:block;overflow-x:auto;}
@@ -496,22 +500,40 @@
 
   /* ---------- Mermaid 渲染（GM 管道加载库，绕过页面 CSP；失败降级源码） ---------- */
   let mermaidLib = null, mermaidLoading = null;
+  function fetchText(url, timeout) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({ method: 'GET', url, timeout: timeout || 20000,
+        onload: (r) => (r.status === 200 && r.responseText) ? resolve(r.responseText) : reject(new Error('HTTP ' + r.status)),
+        onerror: () => reject(new Error('network')), ontimeout: () => reject(new Error('timeout')) });
+    });
+  }
+  function initMermaid(code) {
+    // esbuild 打包库把 var 声明的中间变量用 globalThis.xxx 引用；
+    // 在 new Function 作用域里 var 是局部的，需把这类引用改回裸标识符
+    let src = code
+      .replace(/globalThis\.(__esbuild_\w+)/g, '$1')
+      .replace(/globalThis\[["'](__esbuild_\w+)["']\]/g, '$1');
+    const lib = new Function(src + '\n;return (typeof mermaid !== "undefined") ? mermaid : (typeof window !== "undefined" ? window.mermaid : null);')();
+    if (lib && lib.initialize) {
+      lib.initialize({ startOnLoad: false, theme: 'dark', fontFamily: 'PingFang SC, Microsoft YaHei, sans-serif' });
+      mermaidLib = lib; return true;
+    }
+    return false;
+  }
   function ensureMermaid(cb) {
     if (mermaidLib) return cb(true);
     if (!mermaidLoading) {
-      mermaidLoading = new Promise((resolve) => {
-        GM_xmlhttpRequest({ method: 'GET', url: 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js', timeout: 20000,
-          onload: (r) => {
-            try {
-              const lib = new Function(r.responseText + '\n;return (typeof mermaid !== "undefined") ? mermaid : (typeof window !== "undefined" ? window.mermaid : null);')();
-              if (lib && lib.initialize) {
-                lib.initialize({ startOnLoad: false, theme: 'dark', fontFamily: 'PingFang SC, Microsoft YaHei, sans-serif' });
-                mermaidLib = lib; resolve(true);
-              } else resolve(false);
-            } catch (e) { resolve(false); }
-          },
-          onerror: () => resolve(false), ontimeout: () => resolve(false) });
-      });
+      // 国内优先：本地服务托管 → npmmirror 镜像 → jsDelivr 兜底
+      const base = (settings.asrURL || DEFAULTS.asrURL).replace(/\/+$/, '');
+      const urls = [base + '/mermaid.min.js',
+                    'https://registry.npmmirror.com/mermaid/11/files/dist/mermaid.min.js',
+                    'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js'];
+      mermaidLoading = (async () => {
+        for (const u of urls) {
+          try { if (initMermaid(await fetchText(u))) return true; } catch (e) { }
+        }
+        return false;
+      })();
     }
     mermaidLoading.then(cb);
   }
@@ -525,7 +547,15 @@
         const code = el.dataset.code || '';
         if (!ok) { el.innerHTML = '<pre>' + code + '</pre><div class="bil-ai-status">Mermaid 库加载失败（网络原因），已显示源码</div>'; return; }
         try {
-          mermaidLib.render('bil-mmd-' + Date.now() + '-' + i, code).then(({ svg }) => { el.innerHTML = svg; })
+          mermaidLib.render('bil-mmd-' + Date.now() + '-' + i, code).then(({ svg }) => {
+            el.innerHTML = svg; el.dataset.zoom = '1'; el.title = '点击查看大图';
+            el.addEventListener('click', () => {
+              // 新标签页看大图：补深色底，避免透明 SVG 在白底上看不清
+              const big = el.innerHTML.replace('<svg ', '<svg style="background:#1e2024;padding:24px;border-radius:12px" ');
+              const blob = new Blob([big], { type: 'image/svg+xml' });
+              window.open(URL.createObjectURL(blob), '_blank');
+            });
+          })
             .catch(() => { el.innerHTML = '<pre>' + code + '</pre>'; });
         } catch (e) { el.innerHTML = '<pre>' + code + '</pre>'; }
       });
