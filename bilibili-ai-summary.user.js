@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站 AI 视频总结 + 追问（本地LLM）
 // @namespace    bili-ai-summary
-// @version      0.1.0
+// @version      0.2.0
 // @description  在视频详情页手动触发 AI 总结（基于 CC 字幕，可继续追问）；可选开启列表页悬浮触发。默认走本地 Agent2API（OpenAI 兼容接口），可在油猴菜单中配置。
 // @author       Daiziangi
 // @match        *://www.bilibili.com/*
@@ -13,6 +13,7 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @connect      api.bilibili.com
+// @connect      cdn.jsdelivr.net
 // @connect      localhost
 // @connect      127.0.0.1
 // @connect      *
@@ -31,6 +32,8 @@
     apiKey: '',
     model: 'gpt-4o-mini',
     hoverEnabled: false,   // 列表页悬浮触发（默认关，成本高）
+    asrEnabled: false,     // 无字幕时本地语音转写（需运行 asr-service，默认关）
+    asrURL: 'http://localhost:8687',
     maxSubChars: 14000     // 送入 LLM 的字幕上限（字符）
   };
   function loadJSON(key, def) {
@@ -213,6 +216,27 @@
     return j.body.map(x => '[' + fmtT(x.from) + '] ' + x.content).join('\n');
   }
 
+  /* 本地语音转写（asr-service，faster-whisper）。仅在用户开启 asrEnabled 时调用。 */
+  function localPost(path, body, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'POST', url: settings.asrURL.replace(/\/+$/, '') + path,
+        headers: { 'Content-Type': 'application/json' },
+        data: JSON.stringify(body || {}), timeout: timeoutMs || 1800000,
+        onload: (r) => {
+          try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(new Error('转写服务响应异常')); }
+        },
+        onerror: () => reject(new Error('无法连接本地转写服务（' + settings.asrURL + '），确认 asr-service 已启动')),
+        ontimeout: () => reject(new Error('本地转写超时'))
+      });
+    });
+  }
+  async function getAsrText(bv) {
+    const j = await localPost('/transcribe', { bvid: bv });
+    if (!j || !j.ok || !j.text) throw new Error(j && j.msg ? j.msg : '转写结果为空');
+    return { text: j.text, cached: !!j.cached };
+  }
+
   /* ================= LLM（OpenAI 兼容，流式） ================= */
   function llmStream(messages, onDelta, onDone, onError) {
     const s = settings;
@@ -268,7 +292,7 @@
   }
 
   /* ================= 面板 UI ================= */
-  let uiReady = false, tabBtn = null, panel = null, msgList = null, inputEl = null, sendBtn = null;
+  let uiReady = false, tabBtn = null, panel = null, msgList = null, inputEl = null, sendBtn = null, refreshBadgeFn = null;
   let messages = []; // {role, content}
   let busy = false;
 
@@ -368,7 +392,15 @@
     let out = '';
     for (let i = 0; i < parts.length; i++) {
       if (i % 2 === 1) { // 代码块
-        out += '<pre>' + parts[i].replace(/^[a-zA-Z0-9_+#-]*\r?\n/, '').replace(/\n$/, '') + '</pre>';
+        const langM = parts[i].match(/^\s*([a-zA-Z0-9_+#-]*)\r?\n/);
+        const lang = langM ? langM[1].toLowerCase() : '';
+        const code = parts[i].replace(/^[a-zA-Z0-9_+#-]*\r?\n/, '').replace(/\n$/, '');
+        if (lang === 'mermaid') {
+          // 图表语言：交给 Mermaid 渲染（库加载失败时降级为源码）
+          out += '<div class="bil-ai-mmd" data-code="' + code.replace(/"/g, '&quot;') + '"><div class="bil-ai-status">图表渲染中…</div></div>';
+        } else {
+          out += '<pre>' + code + '</pre>';
+        }
         continue;
       }
       const lines = parts[i].split('\n');
@@ -458,8 +490,46 @@
     return {
       el: el,
       push(d) { acc += d; if (!timer) timer = setTimeout(() => { timer = null; flush(); }, 120); },
-      finish() { if (timer) { clearTimeout(timer); timer = null; } flush(); return acc; }
+      finish() { if (timer) { clearTimeout(timer); timer = null; } flush(); renderMermaidIn(el); return acc; }
     };
+  }
+
+  /* ---------- Mermaid 渲染（GM 管道加载库，绕过页面 CSP；失败降级源码） ---------- */
+  let mermaidLib = null, mermaidLoading = null;
+  function ensureMermaid(cb) {
+    if (mermaidLib) return cb(true);
+    if (!mermaidLoading) {
+      mermaidLoading = new Promise((resolve) => {
+        GM_xmlhttpRequest({ method: 'GET', url: 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js', timeout: 20000,
+          onload: (r) => {
+            try {
+              const lib = new Function(r.responseText + '\n;return (typeof mermaid !== "undefined") ? mermaid : (typeof window !== "undefined" ? window.mermaid : null);')();
+              if (lib && lib.initialize) {
+                lib.initialize({ startOnLoad: false, theme: 'dark', fontFamily: 'PingFang SC, Microsoft YaHei, sans-serif' });
+                mermaidLib = lib; resolve(true);
+              } else resolve(false);
+            } catch (e) { resolve(false); }
+          },
+          onerror: () => resolve(false), ontimeout: () => resolve(false) });
+      });
+    }
+    mermaidLoading.then(cb);
+  }
+  function renderMermaidIn(root) {
+    if (!root) return;
+    const blocks = root.querySelectorAll('.bil-ai-mmd:not([data-done])');
+    if (!blocks.length) return;
+    ensureMermaid((ok) => {
+      blocks.forEach((el, i) => {
+        el.dataset.done = '1';
+        const code = el.dataset.code || '';
+        if (!ok) { el.innerHTML = '<pre>' + code + '</pre><div class="bil-ai-status">Mermaid 库加载失败（网络原因），已显示源码</div>'; return; }
+        try {
+          mermaidLib.render('bil-mmd-' + Date.now() + '-' + i, code).then(({ svg }) => { el.innerHTML = svg; })
+            .catch(() => { el.innerHTML = '<pre>' + code + '</pre>'; });
+        } catch (e) { el.innerHTML = '<pre>' + code + '</pre>'; }
+      });
+    });
   }
 
   function ensureUI() {
@@ -473,14 +543,44 @@
     D.body.appendChild(tabBtn);
     tabBtn.addEventListener('click', () => {
       panel.classList.toggle('open');
-      if (panel.classList.contains('open') && messages.length === 0 && !busy) summarizeFlow();
+      if (panel.classList.contains('open')) { refreshAsrBadge(); if (messages.length === 0 && !busy) summarizeFlow(); }
     });
+
+    /* ASR 状态徽章：关=灰 ASR 关 / 开+在线=绿 ASR 开 / 开+离线=橙 ASR 离线；点击直接进设置 */
+    function refreshAsrBadge() {
+      const b = D.getElementById('bil-ai-asr-badge');
+      if (!b) return;
+      if (!settings.asrEnabled) {
+        b.textContent = 'ASR 关';
+        b.style.background = '#22252a'; b.style.color = '#9499a0';
+        b.title = '本地语音转写未开启：无字幕视频将退化为标题+简介总结（点击进入设置开启）';
+        return;
+      }
+      b.textContent = 'ASR …';
+      GM_xmlhttpRequest({ method: 'GET', url: (settings.asrURL || DEFAULTS.asrURL).replace(/\/+$/, '') + '/health', timeout: 4000,
+        onload: (r) => {
+          if (String(r.responseText || '').indexOf('"ok"') >= 0) {
+            b.textContent = 'ASR 开';
+            b.style.background = 'rgba(25,160,90,.25)'; b.style.color = '#5fd39a';
+            b.title = '本地语音转写已开启且服务在线';
+          } else { badgeOffline(b); }
+        },
+        onerror: () => badgeOffline(b),
+        ontimeout: () => badgeOffline(b) });
+    }
+    function badgeOffline(b) {
+      b.textContent = 'ASR 离线';
+      b.style.background = 'rgba(251,114,153,.18)'; b.style.color = '#fb7299';
+      b.title = '转写开关已开但服务未运行：点设置面板的「▶ 启动转写服务」';
+    }
+    refreshBadgeFn = refreshAsrBadge;
 
     panel = D.createElement('div');
     panel.id = 'bil-ai-panel';
     panel.innerHTML = `
       <div id="bil-ai-head">
         <span class="title">AI 视频总结</span>
+        <span id="bil-ai-asr-badge" title="无字幕视频的本地语音转写（在设置中开启）" style="cursor:pointer;font-size:11px;padding:2px 7px;border-radius:10px;background:#22252a;color:#9499a0;">ASR ?</span>
         <span class="btn" id="bil-ai-again">重新总结</span>
         <span class="btn" id="bil-ai-clear">清空</span>
         <span class="btn" id="bil-ai-cfg">设置</span>
@@ -501,6 +601,7 @@
     panel.querySelector('#bil-ai-again').addEventListener('click', () => { if (!busy) summarizeFlow(); });
     panel.querySelector('#bil-ai-clear').addEventListener('click', () => { messages = []; msgList.innerHTML = ''; });
     panel.querySelector('#bil-ai-cfg').addEventListener('click', openSettings);
+    panel.querySelector('#bil-ai-asr-badge').addEventListener('click', openSettings);
     sendBtn.addEventListener('click', doFollowUp);
     inputEl.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doFollowUp(); }
@@ -510,6 +611,40 @@
       const ts = e.target.closest && e.target.closest('.bil-ai-ts');
       if (ts) { seekTo(parseFloat(ts.dataset.t) || 0); }
     });
+  }
+
+  /* 非流式一次性调用（分段总结用） */
+  function llmComplete(msgs) {
+    return new Promise((resolve, reject) => {
+      let acc = '';
+      llmStream(msgs, (d) => { acc += d; },
+        () => { if (acc) resolve(acc); else reject(new Error('LLM 返回为空')); },
+        (e) => reject(new Error(typeof e === 'string' ? e : (e && e.message) || 'LLM 调用失败')));
+    });
+  }
+
+  /* 长转写稿：分段要点 → 汇总（避免 maxSubChars 截断丢内容） */
+  async function chunkedSummary(info, subText, st) {
+    const chunks = [];
+    let buf = '';
+    for (const line of subText.split('\n')) {
+      if (buf && (buf.length + line.length) > settings.maxSubChars) { chunks.push(buf); buf = ''; }
+      buf += line + '\n';
+    }
+    if (buf.trim()) chunks.push(buf);
+    const maxChunks = 8; // 上限：最多 8 段（约 2 小时视频），超出部分明示放弃
+    const notes = [];
+    const n = Math.min(chunks.length, maxChunks);
+    for (let i = 0; i < n; i++) {
+      st.textContent = '视频较长，分段总结中… 第 ' + (i + 1) + '/' + chunks.length + ' 段';
+      const r = await llmComplete([
+        { role: 'system', content: '你是视频笔记助手。只输出该片段的要点笔记（短标题+要点，保留时间戳），禁止 Mermaid/HTML/代码。' },
+        { role: 'user', content: '视频标题：' + (info.title || '') + '\n\n以下是完整视频的第 ' + (i + 1) + '/' + chunks.length + ' 段内容：\n\n' + chunks[i] }
+      ]);
+      notes.push(r.length > 4000 ? r.slice(0, 4000) + '\n…' : r);
+    }
+    if (chunks.length > maxChunks) notes.push('（注：视频过长，第 ' + (maxChunks + 1) + '-' + chunks.length + ' 段未纳入本次总结）');
+    return notes;
   }
 
   /* ---------- 总结主流程 ---------- */
@@ -534,14 +669,62 @@
       subText = await getSubtitleText(info);
     } catch (e) { subText = null; }
 
-    const sys = '你是B站视频总结助手。回答必须基于提供的视频字幕内容。要求：1) 总结条理清晰，用短标题+要点的结构；2) 引用内容尽量给出对应时间点（如 [05:12]）；3) 字幕内容不足以回答时，如实说明。';
+    const sys = '你是B站视频总结助手。回答必须基于提供的视频内容。要求：1) 总结条理清晰，用短标题+要点的结构；2) 引用内容尽量给出对应时间点（如 [05:12] 或 [05:12-06:30]）；3) 内容不足以回答时如实说明；4) 使用纯 Markdown（标题/列表/表格/引用/加粗/时间戳）；需要表达流程或关系时，优先用文字/表格，确实适合图形化时可用 ```mermaid 代码块（仅 flowchart/graph/sequenceDiagram），严禁输出 HTML/CSS/JSON 配置等其他代码语言。';
     let user;
-    if (subText) {
-      if (subText.length > settings.maxSubChars) {
+    if (subText && subText.length > settings.maxSubChars) {
+      // 长视频：分段要点 → 汇总，不丢内容
+      const st = addStatus('视频较长，分段总结中…');
+      try {
+        const notes = await chunkedSummary(info, subText, st);
+        addStatus('分段要点完成，正在生成整体总结…');
+        user = '视频标题：' + (info.title || '') + '\nUP主：' + (info.owner && info.owner.name || '') + '\n\n以下是完整视频各分段的要点笔记（带时间戳）：\n\n' + notes.join('\n\n') + '\n\n请基于以上要点生成一份结构化的整体中文总结。';
+        subText = null; // 已消费，走总结分支
+      } catch (e) {
+        st.textContent += '失败（' + (e.message || e) + '），退回截断模式';
         subText = subText.slice(0, settings.maxSubChars) + '\n…（字幕过长已截断，后半部分不在上下文中）';
-        addStatus('字幕较长，已截断到 ' + settings.maxSubChars + ' 字符');
+        user = '视频标题：' + (info.title || '') + '\nUP主：' + (info.owner && info.owner.name || '') + '\n\n以下是视频字幕（带时间戳）：\n\n' + subText + '\n\n请为这个视频生成一份结构化的中文总结。';
+        subText = null;
       }
+    } else if (subText) {
       user = '视频标题：' + (info.title || '') + '\nUP主：' + (info.owner && info.owner.name || '') + '\n\n以下是视频字幕（带时间戳）：\n\n' + subText + '\n\n请为这个视频生成一份结构化的中文总结。';
+    } else if (settings.asrEnabled) {
+      const stAsr = addStatus('无 CC 字幕，正在本地转写语音…');
+      const pollTimer = setInterval(() => {
+        GM_xmlhttpRequest({ method: 'GET', url: (settings.asrURL || DEFAULTS.asrURL).replace(/\/+$/, '') + '/progress?bvid=' + bv, timeout: 4000,
+          onload: (r) => {
+            try {
+              const p = JSON.parse(r.responseText);
+              if (p.stage === 'download') stAsr.textContent = '正在下载音频… ' + Math.round(p.pct) + '%';
+              else if (p.stage === 'transcribe') stAsr.textContent = '本地转写中… ' + Math.round(p.pct) + '%（首次较慢，之后有缓存）';
+            } catch (e) { }
+          },
+          onerror: () => { }, ontimeout: () => { } });
+      }, 2000);
+      try {
+        const asr = await getAsrText(bv);
+        clearInterval(pollTimer);
+        stAsr.textContent = '语音转写完成' + (asr.cached ? '（缓存）' : '') + '，将基于转写稿总结';
+        subText = asr.text;
+        if (subText.length > settings.maxSubChars) {
+          // 转写稿过长：复用分段总结，不截断
+          try {
+            const notes = await chunkedSummary(info, subText, stAsr);
+            user = '视频标题：' + (info.title || '') + '\nUP主：' + (info.owner && info.owner.name || '') + '\n\n以下是视频语音转写稿的分段要点笔记（带时间戳，可能有个别转写错误）：\n\n' + notes.join('\n\n') + '\n\n请基于以上要点生成一份结构化的整体中文总结。';
+            subText = null;
+          } catch (e2) {
+            stAsr.textContent += '；汇总失败，退回截断模式';
+            subText = subText.slice(0, settings.maxSubChars) + '\n…（转写稿过长已截断）';
+          }
+        }
+        if (subText) {
+          user = '视频标题：' + (info.title || '') + '\nUP主：' + (info.owner && info.owner.name || '') + '\n\n以下是视频语音转写稿（带时间戳，可能有个别转写错误）：\n\n' + subText + '\n\n请为这个视频生成一份结构化的中文总结。';
+          subText = null;
+        }
+      } catch (e) {
+        clearInterval(pollTimer);
+        stAsr.textContent = '本地转写失败：' + (e.message || e) + '（可在油猴菜单或设置面板一键启动服务）';
+        user = '视频标题：' + (info.title || '') + '\n简介：' + (info.desc || '') + '\n\n注意：该视频没有可用的 CC 字幕，本地语音转写也未成功。请基于标题和简介给出简要总结，并在开头明确提示「本总结基于标题与简介，未基于视频内容，内容可能不完整」。';
+      }
     } else {
       addStatus('该视频没有可用的 CC 字幕，将基于标题和简介做简要总结');
       user = '视频标题：' + (info.title || '') + '\n简介：' + (info.desc || '') + '\n\n注意：该视频没有可用的 CC 字幕。请基于标题和简介给出简要总结，并在开头明确提示「本总结基于标题与简介，未基于字幕，内容可能不完整」。';
@@ -608,11 +791,22 @@
           <label>字幕送入上限（字符）</label>
           <input type="text" id="bil-ai-cfg-maxsub">
           <label><input type="checkbox" id="bil-ai-cfg-hover"> 列表页/搜索页悬浮视频卡片时自动出总结（默认关）</label>
-          <div class="tip">提示：无 CC 字幕的视频会退化为「标题+简介」总结；字幕与问题会发送到你配置的 LLM 接口。</div>
+          <label><input type="checkbox" id="bil-ai-cfg-asr"> 无字幕时用本地语音转写（需启动 asr-service，转写一次约几分钟）</label>
+          <label>语音转写服务地址</label>
+          <input type="text" id="bil-ai-cfg-asrurl">
+          <div class="tip">提示：无 CC 字幕的视频会退化为「标题+简介」总结；开启语音转写后可基于完整视频内容总结。字幕与问题会发送到你配置的 LLM 接口。</div>
+          <div class="row"><button id="bil-ai-cfg-asr-start" type="button">▶ 启动转写服务</button><button id="bil-ai-cfg-asr-stop" type="button">■ 停止转写服务</button></div>
+          <div class="tip">启动按钮走系统协议（biliasr://，首次需在注册协议后使用并允许一次）；停止直接通知服务退出。</div>
           <div class="row"><button id="bil-ai-cfg-close">取消</button><button id="bil-ai-cfg-save">保存</button></div>
         </div>`;
       D.body.appendChild(box);
       box.querySelector('#bil-ai-cfg-close').addEventListener('click', () => { box.style.display = 'none'; });
+    box.querySelector('#bil-ai-cfg-asr-start').addEventListener('click', () => { location.href = 'biliasr://start'; toast('已请求系统拉起转写服务…'); });
+    box.querySelector('#bil-ai-cfg-asr-stop').addEventListener('click', () => {
+      GM_xmlhttpRequest({ method: 'POST', url: (settings.asrURL || DEFAULTS.asrURL).replace(/\/+$/, '') + '/shutdown', timeout: 5000,
+        onload: () => toast('转写服务已停止'),
+        onerror: () => toast('服务本来就没在运行') });
+    });
       box.addEventListener('click', (e) => { if (e.target === box) box.style.display = 'none'; });
       box.querySelector('#bil-ai-cfg-save').addEventListener('click', () => {
         settings.baseURL = box.querySelector('#bil-ai-cfg-url').value.trim() || DEFAULTS.baseURL;
@@ -620,8 +814,11 @@
         settings.model = box.querySelector('#bil-ai-cfg-model').value.trim() || DEFAULTS.model;
         settings.maxSubChars = parseInt(box.querySelector('#bil-ai-cfg-maxsub').value, 10) || DEFAULTS.maxSubChars;
         settings.hoverEnabled = box.querySelector('#bil-ai-cfg-hover').checked;
+        settings.asrEnabled = box.querySelector('#bil-ai-cfg-asr').checked;
+        settings.asrURL = box.querySelector('#bil-ai-cfg-asrurl').value.trim() || DEFAULTS.asrURL;
         saveJSON('bil_ai_cfg', settings);
         box.style.display = 'none';
+        if (typeof refreshBadgeFn === 'function') refreshBadgeFn();
         toast('设置已保存');
       });
     }
@@ -630,9 +827,16 @@
     box.querySelector('#bil-ai-cfg-model').value = settings.model;
     box.querySelector('#bil-ai-cfg-maxsub').value = settings.maxSubChars;
     box.querySelector('#bil-ai-cfg-hover').checked = !!settings.hoverEnabled;
+    box.querySelector('#bil-ai-cfg-asr').checked = !!settings.asrEnabled;
+    box.querySelector('#bil-ai-cfg-asrurl').value = settings.asrURL;
     box.style.display = 'flex';
   }
   GM_registerMenuCommand('⚙️ AI总结设置', openSettings);
+  GM_registerMenuCommand('■ 停止语音转写服务', () => {
+    GM_xmlhttpRequest({ method: 'POST', url: (settings.asrURL || DEFAULTS.asrURL).replace(/\/+$/, '') + '/shutdown', timeout: 5000,
+      onload: () => toast('转写服务已停止'),
+      onerror: () => toast('服务本来就没在运行') });
+  });
 
   /* ================= 悬浮触发（可选） ================= */
   const hoverCacheKey = 'bil_ai_hover_cache';
