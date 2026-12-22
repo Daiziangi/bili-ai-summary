@@ -6,7 +6,7 @@ __pycache__/
 config.json
 check.js
 chk*.js
-md_test.js
+md_test*.js
 *.log
 B站AI视频总结.user.js
 mm_test.js
