@@ -552,7 +552,7 @@
             el.addEventListener('click', () => {
               // 新标签页看大图：包一层 HTML 文档（不改 svg 自身属性，避免 XML style 重复报错）
               const doc = '<!doctype html><html><body style="background:#1e2024;margin:0;padding:24px;display:flex;align-items:center;justify-content:center;min-height:100vh">' + el.innerHTML + '</body></html>';
-              const blob = new Blob([doc], { type: 'text/html' });
+              const blob = new Blob(['\ufeff', doc], { type: 'text/html;charset=utf-8' });
               window.open(URL.createObjectURL(blob), '_blank');
             });
           })
