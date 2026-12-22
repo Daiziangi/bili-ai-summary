@@ -391,6 +391,9 @@
     return s;
   }
   function renderMarkdown(src) {
+    // 兜底净化：LLM 偶发违反禁令输出内联 HTML/CSS，剥掉标签只留文本
+    src = src.replace(/<(style|script)[\s\S]*?<\/\1>/gi, '')
+             .replace(/<\/?(span|div|font|p|section|b|i|u|em|strong|small|sub|sup|br|hr|table|tr|td|th|ul|ol|li|a|h[1-6])\b[^>]*>/gi, '');
     const esc = escapeHtml(src);
     const parts = esc.split('```');
     let out = '';
