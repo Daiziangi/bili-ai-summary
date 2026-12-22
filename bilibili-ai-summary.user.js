@@ -550,9 +550,9 @@
           mermaidLib.render('bil-mmd-' + Date.now() + '-' + i, code).then(({ svg }) => {
             el.innerHTML = svg; el.dataset.zoom = '1'; el.title = '点击查看大图';
             el.addEventListener('click', () => {
-              // 新标签页看大图：补深色底，避免透明 SVG 在白底上看不清
-              const big = el.innerHTML.replace('<svg ', '<svg style="background:#1e2024;padding:24px;border-radius:12px" ');
-              const blob = new Blob([big], { type: 'image/svg+xml' });
+              // 新标签页看大图：包一层 HTML 文档（不改 svg 自身属性，避免 XML style 重复报错）
+              const doc = '<!doctype html><html><body style="background:#1e2024;margin:0;padding:24px;display:flex;align-items:center;justify-content:center;min-height:100vh">' + el.innerHTML + '</body></html>';
+              const blob = new Blob([doc], { type: 'text/html' });
               window.open(URL.createObjectURL(blob), '_blank');
             });
           })
